@@ -392,19 +392,40 @@ export class SimpleIMAPService {
 
         const limitedUids = Array.isArray(uids) ? uids.slice(0, limit) : [];
 
+        // Fetch matched uids directly within the lock we already hold. Do NOT
+        // call getEmailById here: it re-acquires getMailboxLock on every folder,
+        // and re-locking this same mailbox deadlocks (the lock is never released,
+        // jamming all later IMAP ops).
         for (const uid of limitedUids) {
-          const email = await this.getEmailById(uid.toString());
-          if (email) {
-            // Return truncated body for search results (list view), without attachment content
+          for await (const message of this.client.fetch(uid.toString(), {
+            envelope: true,
+            bodyStructure: true,
+            flags: true,
+            uid: true,
+            source: true
+          }, { uid: true })) {
+            if (!message.source) continue;
+            const parsed = await simpleParser(message.source);
+            const fullBody = parsed.text || parsed.html || '';
             results.push({
-              ...email,
-              body: truncateBody(email.body),
-              // Remove attachment content from search results to reduce payload size
-              attachments: email.attachments?.map(att => ({
-                filename: att.filename,
+              id: message.uid.toString(),
+              from: parsed.from?.text || '',
+              to: parsed.to?.text ? [parsed.to.text] : [],
+              cc: parsed.cc?.text ? [parsed.cc.text] : [],
+              subject: parsed.subject || '(No Subject)',
+              body: truncateBody(fullBody),
+              bodyPreview: truncateBody(fullBody),
+              isHtml: !!parsed.html,
+              date: parsed.date || new Date(),
+              folder,
+              isRead: message.flags?.has('\\Seen') || false,
+              isStarred: message.flags?.has('\\Flagged') || false,
+              hasAttachment: (parsed.attachments?.length || 0) > 0,
+              attachments: parsed.attachments?.map((att: Attachment) => ({
+                filename: att.filename || 'unnamed',
                 contentType: att.contentType,
                 size: att.size,
-                contentId: att.contentId
+                contentId: att.cid
                 // content is intentionally omitted
               }))
             });

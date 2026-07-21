@@ -36,6 +36,19 @@ function truncateBody(body: string, maxLength: number = 300): string {
   return truncated + '...';
 }
 
+function makeId(folder: string, uid: number | string): string {
+  return `${folder}:${uid}`;
+}
+// Split on the LAST colon so folder names containing ':' still parse. A bare
+// legacy uid (no folder prefix) yields folder=null.
+function parseId(id: string): { folder: string | null; uid: string } {
+  const i = id.lastIndexOf(':');
+  if (i > 0 && /^\d+$/.test(id.slice(i + 1))) {
+    return { folder: id.slice(0, i), uid: id.slice(i + 1) };
+  }
+  return { folder: null, uid: id };
+}
+
 export class SimpleIMAPService {
   private client: ImapFlow | null = null;
   private isConnected: boolean = false;
@@ -218,7 +231,7 @@ export class SimpleIMAPService {
 
             // Store full body in cache for later retrieval
             const cachedEmail: EmailMessage = {
-              id: message.uid.toString(),
+              id: makeId(folder, message.uid),
               from: parsed.from?.text || '',
               to: parsed.to?.text ? [parsed.to.text] : [],
               cc: parsed.cc?.text ? [parsed.cc.text] : [],
@@ -287,14 +300,14 @@ export class SimpleIMAPService {
     }
 
     try {
-      // Search all folders for this email
-      const folders = await this.getFolders();
+      const { folder: qualifiedFolder, uid } = parseId(emailId);
 
-      for (const folder of folders) {
-        const lock = await this.client.getMailboxLock(folder.path);
+      // Qualified id: fetch only the owning folder, no all-folders scan.
+      if (qualifiedFolder !== null) {
+        const lock = await this.client.getMailboxLock(qualifiedFolder);
 
         try {
-          for await (const message of this.client.fetch(emailId, {
+          for await (const message of this.client.fetch(uid, {
             envelope: true,
             bodyStructure: true,
             flags: true,
@@ -306,7 +319,58 @@ export class SimpleIMAPService {
 
             const fullBody = parsed.text || parsed.html || '';
             const emailMessage: EmailMessage = {
-              id: message.uid.toString(),
+              id: makeId(qualifiedFolder, message.uid),
+              from: parsed.from?.text || '',
+              to: parsed.to?.text ? [parsed.to.text] : [],
+              cc: parsed.cc?.text ? [parsed.cc.text] : [],
+              subject: parsed.subject || '(No Subject)',
+              body: fullBody, // Full body for individual email view
+              bodyPreview: truncateBody(fullBody),
+              isHtml: !!parsed.html,
+              date: parsed.date || new Date(),
+              folder: qualifiedFolder,
+              isRead: message.flags?.has('\\Seen') || false,
+              isStarred: message.flags?.has('\\Flagged') || false,
+              hasAttachment: (parsed.attachments?.length || 0) > 0,
+              attachments: parsed.attachments?.map((att: Attachment) => ({
+                filename: att.filename || 'unnamed',
+                contentType: att.contentType,
+                size: att.size,
+                content: att.content,
+                contentId: att.cid
+              }))
+            };
+
+            this.emailCache.set(emailMessage.id, emailMessage);
+            return emailMessage;
+          }
+        } finally {
+          lock.release();
+        }
+
+        return null;
+      }
+
+      // Legacy bare uid: fall back to scanning all folders.
+      const folders = await this.getFolders();
+
+      for (const folder of folders) {
+        const lock = await this.client.getMailboxLock(folder.path);
+
+        try {
+          for await (const message of this.client.fetch(uid, {
+            envelope: true,
+            bodyStructure: true,
+            flags: true,
+            uid: true,
+            source: true
+          }, { uid: true })) {
+            if (!message.source) continue;
+            const parsed = await simpleParser(message.source);
+
+            const fullBody = parsed.text || parsed.html || '';
+            const emailMessage: EmailMessage = {
+              id: makeId(folder.path, message.uid),
               from: parsed.from?.text || '',
               to: parsed.to?.text ? [parsed.to.text] : [],
               cc: parsed.cc?.text ? [parsed.cc.text] : [],
@@ -392,19 +456,40 @@ export class SimpleIMAPService {
 
         const limitedUids = Array.isArray(uids) ? uids.slice(0, limit) : [];
 
+        // Fetch matched uids directly within the lock we already hold. Do NOT
+        // call getEmailById here: it re-acquires getMailboxLock on every folder,
+        // and re-locking this same mailbox deadlocks (the lock is never released,
+        // jamming all later IMAP ops).
         for (const uid of limitedUids) {
-          const email = await this.getEmailById(uid.toString());
-          if (email) {
-            // Return truncated body for search results (list view), without attachment content
+          for await (const message of this.client.fetch(uid.toString(), {
+            envelope: true,
+            bodyStructure: true,
+            flags: true,
+            uid: true,
+            source: true
+          }, { uid: true })) {
+            if (!message.source) continue;
+            const parsed = await simpleParser(message.source);
+            const fullBody = parsed.text || parsed.html || '';
             results.push({
-              ...email,
-              body: truncateBody(email.body),
-              // Remove attachment content from search results to reduce payload size
-              attachments: email.attachments?.map(att => ({
-                filename: att.filename,
+              id: makeId(folder, message.uid),
+              from: parsed.from?.text || '',
+              to: parsed.to?.text ? [parsed.to.text] : [],
+              cc: parsed.cc?.text ? [parsed.cc.text] : [],
+              subject: parsed.subject || '(No Subject)',
+              body: truncateBody(fullBody),
+              bodyPreview: truncateBody(fullBody),
+              isHtml: !!parsed.html,
+              date: parsed.date || new Date(),
+              folder,
+              isRead: message.flags?.has('\\Seen') || false,
+              isStarred: message.flags?.has('\\Flagged') || false,
+              hasAttachment: (parsed.attachments?.length || 0) > 0,
+              attachments: parsed.attachments?.map((att: Attachment) => ({
+                filename: att.filename || 'unnamed',
                 contentType: att.contentType,
                 size: att.size,
-                contentId: att.contentId
+                contentId: att.cid
                 // content is intentionally omitted
               }))
             });
@@ -422,6 +507,17 @@ export class SimpleIMAPService {
     }
   }
 
+  private async resolveTarget(id: string): Promise<{ folder: string; uid: string }> {
+    const parsed = parseId(id);
+    if (parsed.folder) return { folder: parsed.folder, uid: parsed.uid };
+    // Legacy bare uid: locate its folder via the scanning getEmailById.
+    const email = await this.getEmailById(id);
+    if (!email) throw new Error(`Email ${id} not found`);
+    const resolved = parseId(email.id);
+    if (!resolved.folder) throw new Error(`Could not resolve folder for email ${id}`);
+    return { folder: resolved.folder, uid: resolved.uid };
+  }
+
   async markEmailRead(emailId: string, isRead: boolean = true): Promise<boolean> {
     logger.debug('Marking email read status', 'IMAPService', { emailId, isRead });
 
@@ -431,18 +527,15 @@ export class SimpleIMAPService {
     }
 
     try {
-      const email = await this.getEmailById(emailId);
-      if (!email) {
-        throw new Error(`Email ${emailId} not found`);
-      }
+      const { folder, uid } = await this.resolveTarget(emailId);
 
-      const lock = await this.client.getMailboxLock(email.folder);
+      const lock = await this.client.getMailboxLock(folder);
 
       try {
         if (isRead) {
-          await this.client.messageFlagsAdd(emailId, ['\\Seen'], { uid: true });
+          await this.client.messageFlagsAdd(uid, ['\\Seen'], { uid: true });
         } else {
-          await this.client.messageFlagsRemove(emailId, ['\\Seen'], { uid: true });
+          await this.client.messageFlagsRemove(uid, ['\\Seen'], { uid: true });
         }
 
         // Update cache
@@ -471,18 +564,15 @@ export class SimpleIMAPService {
     }
 
     try {
-      const email = await this.getEmailById(emailId);
-      if (!email) {
-        throw new Error(`Email ${emailId} not found`);
-      }
+      const { folder, uid } = await this.resolveTarget(emailId);
 
-      const lock = await this.client.getMailboxLock(email.folder);
+      const lock = await this.client.getMailboxLock(folder);
 
       try {
         if (isStarred) {
-          await this.client.messageFlagsAdd(emailId, ['\\Flagged'], { uid: true });
+          await this.client.messageFlagsAdd(uid, ['\\Flagged'], { uid: true });
         } else {
-          await this.client.messageFlagsRemove(emailId, ['\\Flagged'], { uid: true });
+          await this.client.messageFlagsRemove(uid, ['\\Flagged'], { uid: true });
         }
 
         // Update cache
@@ -511,15 +601,12 @@ export class SimpleIMAPService {
     }
 
     try {
-      const email = await this.getEmailById(emailId);
-      if (!email) {
-        throw new Error(`Email ${emailId} not found`);
-      }
+      const { folder, uid } = await this.resolveTarget(emailId);
 
-      const lock = await this.client.getMailboxLock(email.folder);
+      const lock = await this.client.getMailboxLock(folder);
 
       try {
-        await this.client.messageMove(emailId, targetFolder, { uid: true });
+        await this.client.messageMove(uid, targetFolder, { uid: true });
 
         // Update cache
         if (this.emailCache.has(emailId)) {
@@ -552,23 +639,19 @@ export class SimpleIMAPService {
       errors: [] as string[]
     };
 
-    // Group emails by their source folder for efficient bulk operations
-    const emailsByFolder = new Map<string, string[]>();
+    // Group emails by their source folder for efficient bulk operations. Keep
+    // the original (qualified) id alongside the raw uid so cache stays keyed by id.
+    const emailsByFolder = new Map<string, { id: string; uid: string }[]>();
 
-    // First, fetch all emails to determine their folders
+    // First, resolve all emails to determine their folders
     for (const emailId of emailIds) {
       try {
-        const email = await this.getEmailById(emailId);
-        if (!email) {
-          results.failed++;
-          results.errors.push(`Email ${emailId} not found`);
-          continue;
-        }
+        const { folder, uid } = await this.resolveTarget(emailId);
 
-        if (!emailsByFolder.has(email.folder)) {
-          emailsByFolder.set(email.folder, []);
+        if (!emailsByFolder.has(folder)) {
+          emailsByFolder.set(folder, []);
         }
-        emailsByFolder.get(email.folder)!.push(emailId);
+        emailsByFolder.get(folder)!.push({ id: emailId, uid });
       } catch (error: any) {
         results.failed++;
         results.errors.push(`Error fetching email ${emailId}: ${error.message}`);
@@ -576,14 +659,14 @@ export class SimpleIMAPService {
     }
 
     // Now move emails folder by folder
-    for (const [sourceFolder, ids] of emailsByFolder.entries()) {
+    for (const [sourceFolder, entries] of emailsByFolder.entries()) {
       const lock = await this.client.getMailboxLock(sourceFolder);
 
       try {
         // Move each email in this folder
-        for (const emailId of ids) {
+        for (const { id: emailId, uid } of entries) {
           try {
-            await this.client.messageMove(emailId, targetFolder, { uid: true });
+            await this.client.messageMove(uid, targetFolder, { uid: true });
 
             // Update cache
             if (this.emailCache.has(emailId)) {
@@ -616,15 +699,12 @@ export class SimpleIMAPService {
     }
 
     try {
-      const email = await this.getEmailById(emailId);
-      if (!email) {
-        throw new Error(`Email ${emailId} not found`);
-      }
+      const { folder, uid } = await this.resolveTarget(emailId);
 
-      const lock = await this.client.getMailboxLock(email.folder);
+      const lock = await this.client.getMailboxLock(folder);
 
       try {
-        await this.client.messageDelete(emailId, { uid: true });
+        await this.client.messageDelete(uid, { uid: true });
 
         // Remove from cache
         this.emailCache.delete(emailId);
@@ -654,23 +734,19 @@ export class SimpleIMAPService {
       errors: [] as string[]
     };
 
-    // Group emails by their folder for efficient bulk operations
-    const emailsByFolder = new Map<string, string[]>();
+    // Group emails by their folder for efficient bulk operations. Keep the
+    // original (qualified) id alongside the raw uid so cache stays keyed by id.
+    const emailsByFolder = new Map<string, { id: string; uid: string }[]>();
 
-    // First, fetch all emails to determine their folders
+    // First, resolve all emails to determine their folders
     for (const emailId of emailIds) {
       try {
-        const email = await this.getEmailById(emailId);
-        if (!email) {
-          results.failed++;
-          results.errors.push(`Email ${emailId} not found`);
-          continue;
-        }
+        const { folder, uid } = await this.resolveTarget(emailId);
 
-        if (!emailsByFolder.has(email.folder)) {
-          emailsByFolder.set(email.folder, []);
+        if (!emailsByFolder.has(folder)) {
+          emailsByFolder.set(folder, []);
         }
-        emailsByFolder.get(email.folder)!.push(emailId);
+        emailsByFolder.get(folder)!.push({ id: emailId, uid });
       } catch (error: any) {
         results.failed++;
         results.errors.push(`Error fetching email ${emailId}: ${error.message}`);
@@ -678,14 +754,14 @@ export class SimpleIMAPService {
     }
 
     // Now delete emails folder by folder
-    for (const [folder, ids] of emailsByFolder.entries()) {
+    for (const [folder, entries] of emailsByFolder.entries()) {
       const lock = await this.client.getMailboxLock(folder);
 
       try {
         // Delete each email in this folder
-        for (const emailId of ids) {
+        for (const { id: emailId, uid } of entries) {
           try {
-            await this.client.messageDelete(emailId, { uid: true });
+            await this.client.messageDelete(uid, { uid: true });
 
             // Remove from cache
             this.emailCache.delete(emailId);

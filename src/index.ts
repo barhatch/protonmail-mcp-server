@@ -89,14 +89,7 @@ const server = new Server(
   }
 );
 
-/**
- * List all available tools - The Ultimate Proton Mail Toolkit
- */
-server.setRequestHandler(ListToolsRequestSchema, async () => {
-  logger.debug("Listing available tools", "MCPServer");
-
-  return {
-    tools: [
+const TOOLS: any[] = [
       // 📧 EMAIL SENDING TOOLS
       {
         name: "send_email",
@@ -151,6 +144,41 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
           },
           required: ["to"],
+        },
+      },
+      {
+        name: "save_draft",
+        description:
+          "📝 Save a draft to the Drafts folder via IMAP APPEND. Use this instead of send_email when the message should be reviewed/edited before sending.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            to: {
+              type: "string",
+              description: "Recipient email address(es), comma-separated",
+            },
+            cc: {
+              type: "string",
+              description: "CC recipients, comma-separated",
+            },
+            bcc: {
+              type: "string",
+              description: "BCC recipients, comma-separated",
+            },
+            subject: { type: "string", description: "Draft subject" },
+            body: { type: "string", description: "Draft body content" },
+            isHtml: {
+              type: "boolean",
+              description: "Whether body is HTML",
+              default: false,
+            },
+            inReplyTo: {
+              type: "string",
+              description:
+                "Email id being replied to (e.g. 'INBOX:21') — threads the draft into that conversation",
+            },
+          },
+          required: ["subject", "body"],
         },
       },
 
@@ -521,9 +549,52 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           },
         },
       },
-    ],
-  };
+];
+
+/**
+ * List all available tools - The Ultimate Proton Mail Toolkit
+ */
+server.setRequestHandler(ListToolsRequestSchema, async () => {
+  logger.debug("Listing available tools", "MCPServer");
+  return { tools: TOOLS };
 });
+
+/**
+ * Validate required params against each tool's own inputSchema.
+ * The MCP SDK does not enforce inputSchema.required, so do it here at dispatch.
+ */
+function validateRequired(
+  name: string,
+  args: Record<string, unknown>
+): void {
+  const tool = TOOLS.find((t) => t.name === name);
+  const schema = tool?.inputSchema;
+  if (!schema?.required) return;
+  for (const key of schema.required as string[]) {
+    const type = schema.properties?.[key]?.type;
+    const v = args[key];
+    if (type === "string") {
+      if (typeof v !== "string" || v.length === 0) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `Missing or invalid required parameter "${key}" (expected non-empty string)`
+        );
+      }
+    } else if (type === "array") {
+      if (!Array.isArray(v) || v.length === 0) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `Missing or invalid required parameter "${key}" (expected non-empty array)`
+        );
+      }
+    } else if (v === undefined || v === null) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `Missing required parameter "${key}"`
+      );
+    }
+  }
+}
 
 /**
  * Handle tool execution requests
@@ -534,6 +605,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   logger.debug(`Tool called: ${name}`, "MCPServer", args);
 
   try {
+    validateRequired(name, args as Record<string, unknown>);
+
     switch (name) {
       // EMAIL SENDING TOOLS
       case "send_email": {
@@ -556,6 +629,34 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               text: result.success
                 ? `✅ Email sent successfully! Message ID: ${result.messageId}`
                 : `❌ Failed to send email: ${result.error}`,
+            },
+          ],
+        };
+      }
+
+      case "save_draft": {
+        const result = await imapService.saveDraft({
+          from: PROTONMAIL_USERNAME as string,
+          to: args.to as string | undefined,
+          cc: args.cc as string | undefined,
+          bcc: args.bcc as string | undefined,
+          subject: args.subject as string,
+          body: args.body as string,
+          isHtml: args.isHtml as boolean | undefined,
+          inReplyTo: args.inReplyTo as string | undefined,
+        });
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: `✅ Draft saved to ${result.folder}${result.uid ? ` (uid ${result.uid})` : ""}${
+                result.inReplyTo
+                  ? `\nthreaded — In-Reply-To: ${result.inReplyTo}`
+                  : args.inReplyTo
+                    ? `\n⚠️ not threaded — could not resolve a Message-ID for ${args.inReplyTo}`
+                    : ""
+              }`,
             },
           ],
         };

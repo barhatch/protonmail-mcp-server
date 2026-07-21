@@ -45,6 +45,7 @@ export interface EmailMessage {
   hasAttachment: boolean;
   attachments?: EmailAttachment[];
   headers?: Record<string, string>;
+  messageId?: string;
   inReplyTo?: string;
   references?: string[];
 }
